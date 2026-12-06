@@ -1,0 +1,45 @@
+name: GEX levels
+
+on:
+  schedule:
+    # Times are UTC. 00:05 UTC = 7:05 PM EST (Mon-Fri evenings), 13:05 UTC = 8:05 AM EST.
+    # During US daylight saving time (Mar-Nov) these run one hour "later" in New York time.
+    - cron: "5 0 * * 2-6"
+    - cron: "5 13 * * 1-5"
+  workflow_dispatch:   # lets you press "Run workflow" manually
+
+permissions:
+  contents: write
+
+jobs:
+  levels:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install numpy
+        run: pip install numpy
+
+      - name: NQ levels (computed on NDX)
+        run: |
+          mkdir -p levels
+          python gex_levels.py --symbol NDX --out levels/nq.txt
+
+      - name: Gold levels (computed on GLD)
+        if: always()
+        run: |
+          mkdir -p levels
+          python gex_levels.py --symbol GLD --out levels/xau.txt
+
+      - name: Commit results
+        if: always()
+        run: |
+          date -u +"%Y-%m-%d %H:%M UTC" > levels/updated.txt
+          git config user.name "gex-bot"
+          git config user.email "gex-bot@users.noreply.github.com"
+          git add levels
+          git diff --cached --quiet || (git commit -m "Update GEX levels" && git push)
