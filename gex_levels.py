@@ -19,14 +19,16 @@ Usage examples
   python gex_levels.py --symbol GLD --target-price 4100           # gold proxy, ratio-mapped to XAU
   python gex_levels.py --file chain.json --symbol NDX --target-price 25480   # offline / test
 
-Requires: Python 3.9+, numpy.
-Data: https://cdn.cboe.com/api/global/delayed_quotes/options/<SYMBOL>.json (indexes use a leading underscore).
+Requires: Python 3.9+, numpy (and yfinance for the Yahoo backup source).
+Data: Cboe delayed chain https://cdn.cboe.com/api/global/delayed_quotes/options/<SYMBOL>.json
+      (indexes use a leading underscore); if Cboe refuses the request, falls back to Yahoo Finance.
 Open interest only updates once per day, so run this once before the session is enough.
 """
 import argparse
 import json
 import re
 import sys
+import time as time_mod
 from datetime import datetime, time
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
@@ -41,12 +43,83 @@ MIN_T = 2.0 / (365.0 * 24.0)  # floor time-to-expiry at 2 hours so 0DTE gamma do
 
 
 # --------------------------------------------------------------------------- data
-def fetch_chain(symbol: str) -> dict:
+BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                  "Chrome/124.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Origin": "https://www.cboe.com",
+    "Referer": "https://www.cboe.com/",
+}
+
+
+def fetch_cboe(symbol: str, attempts: int = 3) -> dict:
     sym = "_" + symbol if symbol in INDEXES else symbol
     url = f"https://cdn.cboe.com/api/global/delayed_quotes/options/{sym}.json"
-    req = Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urlopen(req, timeout=60) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    last = None
+    for i in range(attempts):
+        try:
+            req = Request(url, headers=BROWSER_HEADERS)
+            with urlopen(req, timeout=60) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception as e:  # HTTPError 403, timeouts, bad JSON ...
+            last = e
+            time_mod.sleep(2 * (i + 1))
+    raise RuntimeError(f"Cboe download failed: {last}")
+
+
+def fetch_yahoo(symbol: str, max_days: int = 120) -> dict:
+    """Backup source: Yahoo Finance via the yfinance package, reshaped like the Cboe payload."""
+    try:
+        import yfinance as yf
+    except ImportError:
+        raise RuntimeError("yfinance is not installed (pip install yfinance)")
+    ysym = "^" + symbol if symbol in INDEXES else symbol
+    tk = yf.Ticker(ysym)
+    hist = tk.history(period="5d")
+    if hist is None or len(hist) == 0:
+        raise RuntimeError(f"Yahoo returned no price history for {ysym}")
+    spot = float(hist["Close"].iloc[-1])
+    today = datetime.now(ET).date()
+    options = []
+    for exp in tk.options:
+        exp_date = datetime.strptime(exp, "%Y-%m-%d").date()
+        if (exp_date - today).days > max_days:
+            continue
+        try:
+            chain = tk.option_chain(exp)
+        except Exception:
+            continue
+        ymd = exp_date.strftime("%y%m%d")
+        for df, cp in ((chain.calls, "C"), (chain.puts, "P")):
+            for row in df.itertuples():
+                oi = getattr(row, "openInterest", 0)
+                iv = getattr(row, "impliedVolatility", 0)
+                if oi != oi or iv != iv:  # NaN check
+                    continue
+                options.append({"option": f"{symbol}{ymd}{cp}{int(round(float(row.strike) * 1000)):08d}",
+                                "open_interest": float(oi), "iv": float(iv)})
+        time_mod.sleep(0.3)
+    if not options:
+        raise RuntimeError(f"Yahoo returned no option contracts for {ysym}")
+    return {"timestamp": datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S"),
+            "data": {"current_price": spot, "options": options}}
+
+
+def fetch_chain(symbol: str, source: str = "auto") -> dict:
+    if source in ("auto", "cboe"):
+        try:
+            payload = fetch_cboe(symbol)
+            print(f"[data] source: Cboe ({symbol})", file=sys.stderr)
+            return payload
+        except Exception as e:
+            print(f"[data] {e}", file=sys.stderr)
+            if source == "cboe":
+                raise
+            print("[data] falling back to Yahoo Finance", file=sys.stderr)
+    payload = fetch_yahoo(symbol)
+    print(f"[data] source: Yahoo Finance ({symbol})", file=sys.stderr)
+    return payload
 
 
 def parse_chain(payload: dict, now: datetime):
@@ -136,6 +209,8 @@ def main():
     ap.add_argument("--map", choices=["auto", "offset", "ratio"], default="auto",
                     help="auto: offset for index symbols, ratio for ETFs (default)")
     ap.add_argument("--file", help="read a saved Cboe JSON instead of downloading")
+    ap.add_argument("--source", choices=["auto", "cboe", "yahoo"], default="auto",
+                    help="data source: auto tries Cboe first, then Yahoo Finance (default)")
     ap.add_argument("--rate", type=float, default=0.04, help="risk-free rate (default 0.04)")
     ap.add_argument("--div", type=float, default=0.0, help="dividend yield (default 0)")
     ap.add_argument("--wall-range", type=float, default=0.10, help="wall search window, +-fraction of spot")
@@ -145,7 +220,7 @@ def main():
     args = ap.parse_args()
 
     sym = args.symbol.upper()
-    payload = json.load(open(args.file)) if args.file else fetch_chain(sym)
+    payload = json.load(open(args.file)) if args.file else fetch_chain(sym, args.source)
     now = datetime.now(ET)
     ch = parse_chain(payload, now)
     spot = ch["spot"]
