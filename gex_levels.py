@@ -25,9 +25,13 @@ Open interest only updates once per day, so run this once before the session is 
 """
 import argparse
 import json
+import os
 import re
+import subprocess
 import sys
+import time as _time
 from datetime import datetime, time
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
@@ -41,12 +45,57 @@ MIN_T = 2.0 / (365.0 * 24.0)  # floor time-to-expiry at 2 hours so 0DTE gamma do
 
 
 # --------------------------------------------------------------------------- data
+BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                  "Chrome/124.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://www.cboe.com/",
+    "Origin": "https://www.cboe.com",
+}
+
+
+def _get_urllib(url: str) -> str:
+    req = Request(url, headers=BROWSER_HEADERS)
+    try:
+        with urlopen(req, timeout=60) as resp:
+            return resp.read().decode("utf-8")
+    except HTTPError as e:
+        raise RuntimeError(f"HTTP {e.code} from {e.url} (server={e.headers.get('Server')}, "
+                           f"via={e.headers.get('Via')})") from None
+
+
+def _get_curl(url: str) -> str:
+    # curl has a different network fingerprint than Python, which some CDNs treat differently
+    cmd = ["curl", "-sSL", "--compressed", "--max-time", "60", "-w", "\n%{http_code}"]
+    for k, v in BROWSER_HEADERS.items():
+        cmd += ["-H", f"{k}: {v}"]
+    out = subprocess.run(cmd + [url], capture_output=True, text=True, timeout=90)
+    if out.returncode != 0:
+        raise RuntimeError(f"curl failed: {out.stderr.strip()[:200]}")
+    body, _, code = out.stdout.rpartition("\n")
+    if code != "200":
+        raise RuntimeError(f"curl HTTP {code}")
+    return body
+
+
 def fetch_chain(symbol: str) -> dict:
     sym = "_" + symbol if symbol in INDEXES else symbol
-    url = f"https://cdn.cboe.com/api/global/delayed_quotes/options/{sym}.json"
-    req = Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urlopen(req, timeout=60) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    base = os.environ.get("GEX_BASE_URL", "https://cdn.cboe.com/api/global/delayed_quotes/options")
+    url = f"{base}/{sym}.json"
+    attempts = int(os.environ.get("GEX_ATTEMPTS", "6"))
+    pause = float(os.environ.get("GEX_RETRY_SLEEP", "20"))
+    last = None
+    for i in range(1, attempts + 1):
+        for name, getter in (("urllib", _get_urllib), ("curl", _get_curl)):
+            try:
+                return json.loads(getter(url))
+            except Exception as e:  # noqa: BLE001
+                last = e
+                print(f"[fetch] {sym} attempt {i}/{attempts} via {name} failed: {e}", file=sys.stderr)
+        if i < attempts:
+            _time.sleep(pause * i)  # back off a little longer each round
+    sys.exit(f"Could not download {url} after {attempts} attempts: {last}")
 
 
 def parse_chain(payload: dict, now: datetime):
