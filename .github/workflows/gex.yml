@@ -38,6 +38,10 @@ jobs:
       - name: Commit results
         if: always()
         run: |
+          mkdir -p levels/history
+          STAMP=$(TZ=America/New_York date +%Y%m%d_%H%M)
+          [ -f levels/nq.txt ] && cp levels/nq.txt "levels/history/nq_${STAMP}.txt"
+          [ -f levels/xau.txt ] && cp levels/xau.txt "levels/history/xau_${STAMP}.txt"
           date -u +"%Y-%m-%d %H:%M UTC" > levels/updated.txt
           git config user.name "gex-bot"
           git config user.email "gex-bot@users.noreply.github.com"
