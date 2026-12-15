@@ -1,28 +1,56 @@
 name: GEX levels
 
+# Runs twice a day at 7:00 PM and 8:00 AM New York time.
+# GitHub schedules only use UTC, so we trigger at both the winter and summer UTC times and let the
+# "gate" job below check the New York clock and skip the run that is an hour off.
 on:
   schedule:
-    # Times are UTC. 00:05 UTC = 7:05 PM EST (Mon-Fri evenings), 13:05 UTC = 8:05 AM EST.
-    # During US daylight saving time (Mar-Nov) these run one hour "later" in New York time.
-    - cron: "5 0 * * 2-6"
-    - cron: "5 13 * * 1-5"
-  workflow_dispatch:   # lets you press "Run workflow" manually
+    - cron: "5 0 * * 1-5"    # 7:05 PM New York, winter time (Sun-Thu evenings)
+    - cron: "5 23 * * 0-4"   # 7:05 PM New York, summer time (Sun-Thu evenings)
+    - cron: "5 13 * * 1-5"   # 8:05 AM New York, winter time
+    - cron: "5 12 * * 1-5"   # 8:05 AM New York, summer time
+  workflow_dispatch:         # lets you press "Run workflow" manually (always runs)
 
 permissions:
   contents: write
 
+# Runs wait in line instead of colliding with each other
+concurrency:
+  group: gex-levels
+  cancel-in-progress: false
+
 jobs:
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.chk.outputs.run }}
+    steps:
+      - id: chk
+        run: |
+          H=$(TZ=America/New_York date +%H)
+          echo "New York hour is $H"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "$H" = "19" ] || [ "$H" = "08" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Not 7 PM or 8 AM New York time, skipping."
+          fi
+
   levels:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install numpy
-        run: pip install numpy
+      - name: Install packages
+        run: pip install numpy yfinance
 
       - name: NQ levels (computed on NDX)
         run: |
@@ -46,4 +74,14 @@ jobs:
           git config user.name "gex-bot"
           git config user.email "gex-bot@users.noreply.github.com"
           git add levels
-          git diff --cached --quiet || (git commit -m "Update GEX levels" && git push)
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+          git commit -m "Update GEX levels"
+          for i in 1 2 3 4; do
+            git pull --rebase -X theirs origin main && git push && exit 0
+            echo "Push attempt $i failed, retrying..."
+            sleep 5
+          done
+          exit 1
